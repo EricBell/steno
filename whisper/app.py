@@ -2,13 +2,14 @@ import asyncio
 import os
 import shutil
 import tempfile
+import time
 import uuid
 from typing import Any, Dict, Optional
 from pathlib import Path
 from contextlib import asynccontextmanager
 import logging
 
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -232,14 +233,106 @@ async def transcribe_video(
         uploaded_file_path = tmp.name
         await asyncio.to_thread(shutil.copyfileobj, file.file, tmp, 1024 * 1024)
 
+    job_id = _start_job(uploaded_file_path, file.filename, include_timestamps, summarize, language)
+    return {"job_id": job_id}
+
+
+def _start_job(path: str, filename: str, include_timestamps: bool, summarize: bool,
+               language: Optional[str]) -> str:
     job_id = uuid.uuid4().hex[:12]
     JOBS[job_id] = {"status": "running", "stage": "queued", "progress": 0.0,
-                    "filename": file.filename, "result": None, "error": None}
+                    "filename": filename, "result": None, "error": None}
     _prune_jobs()
-    task = asyncio.create_task(_run_job(job_id, uploaded_file_path, include_timestamps, summarize, language))
+    task = asyncio.create_task(_run_job(job_id, path, include_timestamps, summarize, language))
     BACKGROUND_TASKS.add(task)
     task.add_done_callback(BACKGROUND_TASKS.discard)
+    return job_id
+
+
+# --- Chunked uploads (large files) ---
+CHUNK_SIZE = 8 * 1024 * 1024
+UPLOAD_TTL_SECS = 6 * 3600
+UPLOADS: Dict[str, Dict[str, Any]] = {}
+
+
+def _drop_upload(upload_id: str):
+    up = UPLOADS.pop(upload_id, None)
+    if up:
+        video_processor.cleanup(up["path"])
+
+
+def _prune_uploads():
+    now = time.time()
+    for k in [k for k, v in UPLOADS.items() if now - v["touched"] > UPLOAD_TTL_SECS]:
+        _drop_upload(k)
+
+
+@app.post("/api/uploads")
+async def init_upload(body: Dict[str, Any]):
+    """Start a chunked upload. Body: {filename, size}. Returns {upload_id, chunk_size}."""
+    filename = str(body.get("filename") or "")
+    size = int(body.get("size") or 0)
+    max_mb = int(os.getenv("MAX_FILE_SIZE_MB", 500))
+    if size <= 0:
+        raise HTTPException(status_code=400, detail="Missing file size")
+    if size > max_mb * 1024 * 1024:
+        raise HTTPException(status_code=413,
+                            detail=f"File too large. Maximum size is {max_mb}MB. Your file: {size / (1024*1024):.1f}MB")
+    _prune_uploads()
+    with tempfile.NamedTemporaryFile(delete=False, suffix=Path(filename).suffix) as tmp:
+        path = tmp.name
+    upload_id = uuid.uuid4().hex[:12]
+    UPLOADS[upload_id] = {"path": path, "filename": filename, "size": size,
+                          "chunks": {}, "touched": time.time()}
+    logger.info(f"[upload {upload_id}] started: {filename} ({size / (1024*1024):.1f}MB)")
+    return {"upload_id": upload_id, "chunk_size": CHUNK_SIZE}
+
+
+@app.put("/api/uploads/{upload_id}/chunk")
+async def upload_chunk(upload_id: str, offset: int, request: Request):
+    """Write one chunk at the given byte offset (idempotent, so retries are safe)."""
+    up = UPLOADS.get(upload_id)
+    if up is None:
+        raise HTTPException(status_code=404, detail="Unknown upload")
+    data = await request.body()
+    if offset < 0 or offset + len(data) > up["size"]:
+        raise HTTPException(status_code=400, detail="Chunk out of range")
+
+    def write():
+        with open(up["path"], "r+b") as f:
+            f.seek(offset)
+            f.write(data)
+    await asyncio.to_thread(write)
+    up["chunks"][offset] = len(data)
+    up["touched"] = time.time()
+    return {"received": sum(up["chunks"].values())}
+
+
+@app.post("/api/uploads/{upload_id}/complete", status_code=202)
+async def complete_upload(
+    upload_id: str,
+    include_timestamps: bool = Form(default=False),
+    summarize: bool = Form(default=False),
+    language: str = Form(default=None),
+):
+    """Verify all bytes arrived and start the transcription job."""
+    up = UPLOADS.get(upload_id)
+    if up is None:
+        raise HTTPException(status_code=404, detail="Unknown upload")
+    received = sum(up["chunks"].values())
+    if received != up["size"]:
+        raise HTTPException(status_code=409,
+                            detail=f"Incomplete upload: {received} of {up['size']} bytes")
+    UPLOADS.pop(upload_id)
+    logger.info(f"[upload {upload_id}] complete")
+    job_id = _start_job(up["path"], up["filename"], include_timestamps, summarize, language)
     return {"job_id": job_id}
+
+
+@app.delete("/api/uploads/{upload_id}")
+async def cancel_upload(upload_id: str):
+    _drop_upload(upload_id)
+    return {"ok": True}
 
 
 @app.get("/api/jobs/{job_id}")

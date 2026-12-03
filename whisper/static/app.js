@@ -363,26 +363,70 @@ function setProgressLabel(text) {
     document.querySelector('.progress-text').textContent = text;
 }
 
-// Upload with real byte-level progress via XHR. Resolves with the job id.
-function uploadFile(formData, signal, onProgress) {
+// Chunked upload: ~8MB pieces, each retried on failure, with real byte progress.
+// Resolves with the job id.
+function putChunk(url, blob, signal, onBytes) {
     return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        xhr.open('POST', '/api/transcribe');
-        xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded, e.total); };
+        xhr.open('PUT', url);
+        xhr.upload.onprogress = (e) => { if (e.lengthComputable) onBytes(e.loaded); };
         xhr.onload = () => {
-            let data = null;
-            try { data = JSON.parse(xhr.responseText); } catch (e) {}
-            if (xhr.status >= 200 && xhr.status < 300 && data && data.job_id) resolve(data.job_id);
-            else reject(new Error((data && data.detail) || `Upload failed: ${xhr.status} ${xhr.statusText}`));
+            if (xhr.status >= 200 && xhr.status < 300) return resolve();
+            let msg = `Chunk upload failed: ${xhr.status}`;
+            try { msg = JSON.parse(xhr.responseText).detail || msg; } catch (e) {}
+            const err = new Error(msg);
+            err.fatal = xhr.status >= 400 && xhr.status < 500;
+            reject(err);
         };
         xhr.onerror = () => reject(new Error('Network error during upload'));
         xhr.ontimeout = () => reject(new Error('Upload timed out'));
-        signal.addEventListener('abort', () => {
-            xhr.abort();
-            reject(new DOMException('Aborted', 'AbortError'));
-        });
-        xhr.send(formData);
+        xhr.timeout = 120000;
+        const onAbort = () => { xhr.abort(); reject(new DOMException('Aborted', 'AbortError')); };
+        signal.addEventListener('abort', onAbort, { once: true });
+        xhr.send(blob);
     });
+}
+
+async function uploadFile(file, options, signal, onProgress) {
+    const initRes = await fetch('/api/uploads', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name, size: file.size }),
+        signal
+    });
+    const init = await initRes.json().catch(() => ({}));
+    if (!initRes.ok) throw new Error(init.detail || `Upload failed: ${initRes.status}`);
+    const { upload_id, chunk_size } = init;
+
+    try {
+        let done = 0;
+        for (let offset = 0; offset < file.size; offset += chunk_size) {
+            const blob = file.slice(offset, Math.min(offset + chunk_size, file.size));
+            const url = `/api/uploads/${upload_id}/chunk?offset=${offset}`;
+            for (let attempt = 1; ; attempt++) {
+                try {
+                    await putChunk(url, blob, signal, (n) => onProgress(done + n, file.size));
+                    break;
+                } catch (err) {
+                    if (err.name === 'AbortError' || err.fatal || attempt >= 5) throw err;
+                    await new Promise(r => setTimeout(r, 1000 * attempt));
+                }
+            }
+            done += blob.size;
+            onProgress(done, file.size);
+        }
+    } catch (err) {
+        fetch(`/api/uploads/${upload_id}`, { method: 'DELETE' }).catch(() => {});
+        throw err;
+    }
+
+    const form = new FormData();
+    form.append('include_timestamps', options.timestamps);
+    form.append('summarize', options.summarize);
+    const res = await fetch(`/api/uploads/${upload_id}/complete`, { method: 'POST', body: form, signal });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.job_id) throw new Error(data.detail || `Upload failed: ${res.status}`);
+    return data.job_id;
 }
 
 // Poll the server job until it finishes, showing the real stage and progress.
@@ -427,11 +471,6 @@ async function startTranscription(file) {
     abortController = new AbortController();
     const signal = abortController.signal;
 
-    const formData = new FormData();
-    formData.append('file', file);
-    formData.append('include_timestamps', timestampsCheckbox.checked);
-    formData.append('summarize', summarizeCheckbox.checked);
-
     const startTime = Date.now();
     let lastChange = Date.now();
     let lastLoaded = 0;
@@ -441,7 +480,7 @@ async function startTranscription(file) {
         }
     }, 5000);
     try {
-        const jobId = await uploadFile(formData, signal, (loaded, total) => {
+        const jobId = await uploadFile(file, { timestamps: timestampsCheckbox.checked, summarize: summarizeCheckbox.checked }, signal, (loaded, total) => {
             if (loaded !== lastLoaded) { lastLoaded = loaded; lastChange = Date.now(); }
             const mb = (n) => (n / 1048576).toFixed(0);
             setProgress(loaded / total * 100, `${Math.round(loaded / total * 100)}% uploaded (${mb(loaded)} / ${mb(total)} MB)`);
