@@ -25,7 +25,7 @@ Steno lets users upload a video or audio file through a browser UI and receive a
 
 ```
 steno/
-├── pyproject.toml          # Project metadata & dependencies (version: 0.5.0)
+├── pyproject.toml          # Project metadata & dependencies (version: 0.5.1)
 ├── uv.lock                 # Locked dependency tree
 ├── main.py                 # Thin entry point (delegates to whisper/app.py)
 ├── docker-compose.yml      # Local dev (port 8000, no restart policy)
@@ -40,7 +40,7 @@ steno/
     ├── models.py           # Pydantic request/response models
     ├── Dockerfile          # Ubuntu 22.04 base, installs Python 3.11 + ffmpeg + uv
     └── static/
-        ├── index.html      # Single-page UI (version tag: v0.5.0)
+        ├── index.html      # Single-page UI (version tag: v0.5.1)
         ├── app.js          # All frontend logic (~600 lines, vanilla JS)
         └── styles.css      # Styling
 ```

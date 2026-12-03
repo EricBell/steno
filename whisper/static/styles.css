@@ -40,7 +40,7 @@ h1 {
 .drop-zone {
     border: 3px dashed #667eea;
     border-radius: 12px;
-    padding: 60px 20px;
+    padding: 22px 20px;
     text-align: center;
     cursor: pointer;
     transition: all 0.3s ease;
@@ -62,14 +62,19 @@ h1 {
 
 .drop-zone-content {
     display: flex;
-    flex-direction: column;
+    flex-flow: row wrap;
+    justify-content: center;
     align-items: center;
-    gap: 15px;
+    gap: 8px 14px;
+}
+
+.drop-zone-content .drop-zone-hint {
+    flex-basis: 100%;
 }
 
 .upload-icon {
-    width: 64px;
-    height: 64px;
+    width: 36px;
+    height: 36px;
     color: #667eea;
 }
 
@@ -641,7 +646,7 @@ h1 {
     }
 
     .drop-zone {
-        padding: 40px 15px;
+        padding: 18px 12px;
     }
 
     .options {
