@@ -45,7 +45,7 @@ The app is a single FastAPI service (`whisper/app.py`) that serves both the REST
 - `WHISPER_DEVICE` — cpu/cuda (default: cpu)
 - `WHISPER_COMPUTE_TYPE` — int8/float16/etc (default: int8)
 - `OLLAMA_MODEL` — default: llama3.1:8b
-- `MAX_FILE_SIZE_MB` — default: 500; exposed via `GET /api/models` so the frontend reads it dynamically
+- `MAX_FILE_SIZE_MB` — default: 5120 (5 GB); exposed via `GET /api/models` so the frontend reads it dynamically
 - `PORT` — default: 8000
 
 **Versioning:** Version must be updated in three places together:

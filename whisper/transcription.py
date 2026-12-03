@@ -45,7 +45,8 @@ class TranscriptionEngine:
         audio_path: str,
         language: Optional[str] = None,
         include_timestamps: bool = False,
-        progress_cb: Optional[Callable[[float], None]] = None
+        progress_cb: Optional[Callable[[float], None]] = None,
+        offset_seconds: float = 0.0
     ) -> Tuple[str, Optional[List[Dict[str, Any]]], Dict[str, Any]]:
         """
         Transcribe audio file to text.
@@ -54,6 +55,7 @@ class TranscriptionEngine:
             audio_path: Path to audio file (preferably WAV, 16kHz, mono)
             language: Language code (e.g., 'en', 'es'). Auto-detect if None.
             include_timestamps: Whether to include timestamp information
+            offset_seconds: Added to every timestamp (for continuing a split recording)
 
         Returns:
             Tuple of:
@@ -85,6 +87,9 @@ class TranscriptionEngine:
             segment_list = []
 
             last_logged = -10.0
+            # Use HH:MM:SS for the whole transcript if it reaches one hour
+            use_hours = (offset_seconds + (info.duration or 0)) >= 3600
+
             for segment in segments:
                 text = segment.text.strip()
 
@@ -98,13 +103,13 @@ class TranscriptionEngine:
 
                 if include_timestamps:
                     # Format with timestamps: [HH:MM:SS] Text
-                    timestamp = self._format_timestamp(segment.start)
+                    timestamp = self._format_timestamp(segment.start + offset_seconds, use_hours)
                     full_text.append(f"[{timestamp}] {text}")
 
                     # Add to segment list
                     segment_list.append({
-                        "start": segment.start,
-                        "end": segment.end,
+                        "start": segment.start + offset_seconds,
+                        "end": segment.end + offset_seconds,
                         "text": text
                     })
                 else:
@@ -133,12 +138,13 @@ class TranscriptionEngine:
             raise RuntimeError(f"Transcription error: {str(e)}")
 
     @staticmethod
-    def _format_timestamp(seconds: float) -> str:
+    def _format_timestamp(seconds: float, use_hours: bool = False) -> str:
         """
         Format seconds to HH:MM:SS timestamp.
 
         Args:
             seconds: Time in seconds
+            use_hours: Always include the hour part (consistent format across a transcript)
 
         Returns:
             Formatted timestamp string
@@ -147,7 +153,7 @@ class TranscriptionEngine:
         minutes = int((seconds % 3600) // 60)
         secs = int(seconds % 60)
 
-        if hours > 0:
+        if use_hours or hours > 0:
             return f"{hours:02d}:{minutes:02d}:{secs:02d}"
         else:
             return f"{minutes:02d}:{secs:02d}"

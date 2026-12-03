@@ -132,7 +132,7 @@ async def get_models():
         available_models=available_models,
         device=model_info["device"],
         compute_type=model_info["compute_type"],
-        max_file_size_mb=int(os.getenv("MAX_FILE_SIZE_MB", 500))
+        max_file_size_mb=int(os.getenv("MAX_FILE_SIZE_MB", 5120))
     )
 
 
@@ -148,7 +148,7 @@ def _prune_jobs():
 
 
 async def _run_job(job_id: str, uploaded_file_path: str, include_timestamps: bool,
-                   summarize: bool, language: Optional[str]):
+                   summarize: bool, language: Optional[str], offset_seconds: float = 0.0):
     """Process an uploaded file in the background, updating JOBS[job_id]."""
     job = JOBS[job_id]
     audio_file_path = None
@@ -167,7 +167,7 @@ async def _run_job(job_id: str, uploaded_file_path: str, include_timestamps: boo
         loop_progress = lambda f: job.update(progress=f)
         transcript, segments, metadata = await asyncio.to_thread(
             transcription_engine.transcribe_audio,
-            audio_file_path, language, include_timestamps, loop_progress
+            audio_file_path, language, include_timestamps, loop_progress, offset_seconds
         )
 
         segment_models = None
@@ -183,10 +183,12 @@ async def _run_job(job_id: str, uploaded_file_path: str, include_timestamps: boo
             else:
                 logger.warning("Ollama service not available, skipping summarization")
 
+        part_duration = duration if duration > 0 else metadata["duration"]
         response = TranscriptionResponse(
             text=transcript,
             language=metadata["language"],
-            duration=duration if duration > 0 else metadata["duration"],
+            duration=part_duration,
+            end_offset=offset_seconds + part_duration,
             model=transcription_engine.model_size,
             segments=segment_models,
             summary=summary
@@ -207,14 +209,15 @@ async def transcribe_video(
     file: UploadFile = File(..., description="Video or audio file to transcribe"),
     include_timestamps: bool = Form(default=False, description="Include timestamp information"),
     summarize: bool = Form(default=False, description="Generate AI summary using Ollama"),
-    language: str = Form(default=None, description="Language code (e.g., 'en', 'es'). Auto-detect if not provided.")
+    language: str = Form(default=None, description="Language code (e.g., 'en', 'es'). Auto-detect if not provided."),
+    offset_seconds: float = Form(default=0.0, ge=0, description="Added to all timestamps (continue a split recording)")
 ):
     """
     Accept an upload and start a background transcription job.
 
     Returns {"job_id": ...}; poll GET /api/jobs/{job_id} for stage, progress and result.
     """
-    max_file_size_mb = int(os.getenv("MAX_FILE_SIZE_MB", 500))
+    max_file_size_mb = int(os.getenv("MAX_FILE_SIZE_MB", 5120))
     max_size = max_file_size_mb * 1024 * 1024
     file.file.seek(0, 2)
     file_size = file.file.tell()
@@ -229,21 +232,21 @@ async def transcribe_video(
     logger.info(f"Received file: {file.filename} ({file_size / (1024*1024):.2f}MB)")
 
     # Stream to disk in chunks (never hold the whole upload in memory)
-    with tempfile.NamedTemporaryFile(delete=False, suffix=Path(file.filename or "").suffix) as tmp:
+    with tempfile.NamedTemporaryFile(delete=False, dir=video_processor.temp_dir, suffix=Path(file.filename or "").suffix) as tmp:
         uploaded_file_path = tmp.name
         await asyncio.to_thread(shutil.copyfileobj, file.file, tmp, 1024 * 1024)
 
-    job_id = _start_job(uploaded_file_path, file.filename, include_timestamps, summarize, language)
+    job_id = _start_job(uploaded_file_path, file.filename, include_timestamps, summarize, language, offset_seconds)
     return {"job_id": job_id}
 
 
 def _start_job(path: str, filename: str, include_timestamps: bool, summarize: bool,
-               language: Optional[str]) -> str:
+               language: Optional[str], offset_seconds: float = 0.0) -> str:
     job_id = uuid.uuid4().hex[:12]
     JOBS[job_id] = {"status": "running", "stage": "queued", "progress": 0.0,
                     "filename": filename, "result": None, "error": None}
     _prune_jobs()
-    task = asyncio.create_task(_run_job(job_id, path, include_timestamps, summarize, language))
+    task = asyncio.create_task(_run_job(job_id, path, include_timestamps, summarize, language, offset_seconds))
     BACKGROUND_TASKS.add(task)
     task.add_done_callback(BACKGROUND_TASKS.discard)
     return job_id
@@ -272,14 +275,14 @@ async def init_upload(body: Dict[str, Any]):
     """Start a chunked upload. Body: {filename, size}. Returns {upload_id, chunk_size}."""
     filename = str(body.get("filename") or "")
     size = int(body.get("size") or 0)
-    max_mb = int(os.getenv("MAX_FILE_SIZE_MB", 500))
+    max_mb = int(os.getenv("MAX_FILE_SIZE_MB", 5120))
     if size <= 0:
         raise HTTPException(status_code=400, detail="Missing file size")
     if size > max_mb * 1024 * 1024:
         raise HTTPException(status_code=413,
                             detail=f"File too large. Maximum size is {max_mb}MB. Your file: {size / (1024*1024):.1f}MB")
     _prune_uploads()
-    with tempfile.NamedTemporaryFile(delete=False, suffix=Path(filename).suffix) as tmp:
+    with tempfile.NamedTemporaryFile(delete=False, dir=video_processor.temp_dir, suffix=Path(filename).suffix) as tmp:
         path = tmp.name
     upload_id = uuid.uuid4().hex[:12]
     UPLOADS[upload_id] = {"path": path, "filename": filename, "size": size,
@@ -314,6 +317,7 @@ async def complete_upload(
     include_timestamps: bool = Form(default=False),
     summarize: bool = Form(default=False),
     language: str = Form(default=None),
+    offset_seconds: float = Form(default=0.0, ge=0),
 ):
     """Verify all bytes arrived and start the transcription job."""
     up = UPLOADS.get(upload_id)
@@ -325,7 +329,7 @@ async def complete_upload(
                             detail=f"Incomplete upload: {received} of {up['size']} bytes")
     UPLOADS.pop(upload_id)
     logger.info(f"[upload {upload_id}] complete")
-    job_id = _start_job(up["path"], up["filename"], include_timestamps, summarize, language)
+    job_id = _start_job(up["path"], up["filename"], include_timestamps, summarize, language, offset_seconds)
     return {"job_id": job_id}
 
 

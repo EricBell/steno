@@ -110,6 +110,8 @@ PORT=8000
 
 ### 7. File Upload Size Limits
 
+> Since v0.6.0 the browser uploads in 8MB chunks, so a proxy body limit of 8MB+ is enough; the 500MB limit below is only needed for direct `POST /api/transcribe` calls.
+
 For large video files, you may need to configure Nginx/Traefik limits:
 
 **Add to your Dokploy Traefik configuration:**
@@ -210,7 +212,7 @@ Add to Traefik labels:
 ```
 
 **File Upload Validation:**
-- Max file size enforced in code: 500MB
+- Max file size enforced in code: 5 GB (`MAX_FILE_SIZE_MB=5120`); uploads are sent in 8MB chunks, so proxy body limits (below) are no longer a concern for large files
 - Supported formats validated server-side
 - Temp files cleaned up automatically
 

@@ -21,6 +21,7 @@ class TranscriptionResponse(BaseModel):
     text: str = Field(..., description="Complete transcription text")
     language: str = Field(..., description="Detected or specified language code")
     duration: float = Field(..., description="Duration of audio/video in seconds")
+    end_offset: float = Field(default=0.0, description="offset_seconds + duration: where a following part should start")
     model: str = Field(..., description="Whisper model used (e.g., 'base', 'small')")
     segments: Optional[List[TranscriptionSegment]] = Field(default=None, description="Timestamped segments if requested")
     summary: Optional[str] = Field(default=None, description="AI-generated summary if requested")

@@ -25,7 +25,7 @@ Steno lets users upload a video or audio file through a browser UI and receive a
 
 ```
 steno/
-├── pyproject.toml          # Project metadata & dependencies (version: 0.6.0)
+├── pyproject.toml          # Project metadata & dependencies (version: 0.7.0)
 ├── uv.lock                 # Locked dependency tree
 ├── main.py                 # Thin entry point (delegates to whisper/app.py)
 ├── docker-compose.yml      # Local dev (port 8000, no restart policy)
@@ -40,7 +40,7 @@ steno/
     ├── models.py           # Pydantic request/response models
     ├── Dockerfile          # Ubuntu 22.04 base, installs Python 3.11 + ffmpeg + uv
     └── static/
-        ├── index.html      # Single-page UI (version tag: v0.6.0)
+        ├── index.html      # Single-page UI (version tag: v0.7.0)
         ├── app.js          # All frontend logic (~600 lines, vanilla JS)
         └── styles.css      # Styling
 ```
@@ -60,6 +60,8 @@ steno/
 **Frontend dry-run estimate (no upload needed):** On file selection, `app.js` uses `createObjectURL` + a `<video>`/`<audio>` element to read duration client-side. It then estimates processing time using hardcoded model speed factors and checks whether the transcript would fit in Ollama's 128k context window. Transcription only starts when the user clicks "Transcribe." The source filename is shown on every screen (estimate panel, progress, results).
 
 **Share system:** The results header has a Share button (replacing the old "Save to Disk") that opens a dialog of destination cards rendered from the `SHARE_DESTINATIONS[]` array in `app.js`. Each connector is `{ id, label, icon, async run(text, baseName) }` and owns its own config prompt (via `showConfigDialog`) and action. Current connectors: **File** (File System Access API `showSaveFilePicker` starting in Videos, with download-link fallback) and **Email** (`mailto:` link with transcript as body; default address is hardcoded in `app.js`). Add a destination by appending an object to the array.
+
+**Large files & split recordings:** Max upload is 5 GB (`MAX_FILE_SIZE_MB=5120`); chunked upload plus single-pass transcription means files don't need splitting. For users who still split a recording, the optional `offset_seconds` parameter (UI: "Start timestamps at", shown when timestamps are ticked) shifts all timestamps, and the response's `end_offset` (offset + part duration) powers a "Continue from previous part" button. The timestamp format is `HH:MM:SS` for the whole transcript when it reaches 1 hour, else `MM:SS`. Uploads and extracted audio both live in `/app/temp`.
 
 **Cancellation:** The frontend aborts the upload XHR / stops polling. A job already started on the server still runs to completion.
 
@@ -91,7 +93,7 @@ All configuration is via environment variables:
 | `WHISPER_COMPUTE_TYPE` | `int8` | Precision: int8/float16/etc |
 | `OLLAMA_MODEL` | `llama3.1:8b` | LLM for summarization |
 | `OLLAMA_TIMEOUT` | `600` | Seconds before Ollama request times out |
-| `MAX_FILE_SIZE_MB` | `500` | Upload size limit; exposed via `GET /api/models` so frontend reads it dynamically |
+| `MAX_FILE_SIZE_MB` | `5120` | Upload size limit; exposed via `GET /api/models` so frontend reads it dynamically |
 | `PORT` | `8000` | Listening port (3000 in Dokploy) |
 
 **API endpoints:**

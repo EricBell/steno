@@ -138,11 +138,11 @@ GPU processing is significantly faster but requires NVIDIA GPU support.
 
 ## File Size Limits
 
-The default maximum file size is 500MB. To change it, set `MAX_FILE_SIZE_MB` in `docker-compose.yml`:
+The default maximum file size is 5 GB (5120MB). Uploads are sent in 8MB chunks and transcribed in a single run, so there is no need to split large videos. Budget temporary disk space of roughly the file size plus ~115MB per hour of audio. To change the limit, set `MAX_FILE_SIZE_MB` in `docker-compose.yml`:
 
 ```yaml
 environment:
-  - MAX_FILE_SIZE_MB=2048  # 2GB
+  - MAX_FILE_SIZE_MB=10240  # 10GB
 ```
 
 ## Architecture

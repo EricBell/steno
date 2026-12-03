@@ -40,6 +40,35 @@ const summaryText = document.getElementById('summaryText');
 const copyBtn = document.getElementById('copyBtn');
 const newUploadBtn = document.getElementById('newUploadBtn');
 const timestampsCheckbox = document.getElementById('timestamps');
+const offsetRow = document.getElementById('offsetRow');
+const offsetInput = document.getElementById('offsetInput');
+const continueBtn = document.getElementById('continueBtn');
+let lastEndOffset = null; // where the previous transcript ended (seconds)
+
+function formatHMS(secs) {
+    secs = Math.round(secs);
+    const h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60), s = secs % 60;
+    return [h, m, s].map(n => String(n).padStart(2, '0')).join(':');
+}
+
+// "HH:MM:SS", "MM:SS" or plain seconds -> seconds; null if invalid
+function parseHMS(str) {
+    const parts = str.trim().split(':');
+    if (parts.length > 3 || parts.some(p => !/^\d+(\.\d+)?$/.test(p))) return null;
+    return parts.reduce((acc, p) => acc * 60 + parseFloat(p), 0);
+}
+
+function updateOffsetRow() {
+    offsetRow.classList.toggle('hidden', !timestampsCheckbox.checked);
+    if (lastEndOffset) {
+        continueBtn.textContent = `Continue from previous part (${formatHMS(lastEndOffset)})`;
+        continueBtn.classList.remove('hidden');
+    } else {
+        continueBtn.classList.add('hidden');
+    }
+}
+timestampsCheckbox.addEventListener('change', updateOffsetRow);
+continueBtn.addEventListener('click', () => { offsetInput.value = formatHMS(lastEndOffset); });
 const summarizeCheckbox = document.getElementById('summarize');
 const cancelBtn = document.getElementById('cancelBtn');
 const shareBtn = document.getElementById('shareBtn');
@@ -423,6 +452,7 @@ async function uploadFile(file, options, signal, onProgress) {
     const form = new FormData();
     form.append('include_timestamps', options.timestamps);
     form.append('summarize', options.summarize);
+    form.append('offset_seconds', options.offset);
     const res = await fetch(`/api/uploads/${upload_id}/complete`, { method: 'POST', body: form, signal });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.job_id) throw new Error(data.detail || `Upload failed: ${res.status}`);
@@ -461,6 +491,15 @@ async function pollJob(jobId, signal, startTime) {
 }
 
 async function startTranscription(file) {
+    let offsetSeconds = 0;
+    if (timestampsCheckbox.checked) {
+        const parsed = parseHMS(offsetInput.value || '0');
+        if (parsed === null) {
+            showError('Start timestamps at: use HH:MM:SS (e.g. 01:23:45).');
+            return;
+        }
+        offsetSeconds = parsed;
+    }
     currentSourceFile = file.name;
     document.getElementById('progressFile').textContent = file.name;
     hideError();
@@ -480,7 +519,7 @@ async function startTranscription(file) {
         }
     }, 5000);
     try {
-        const jobId = await uploadFile(file, { timestamps: timestampsCheckbox.checked, summarize: summarizeCheckbox.checked }, signal, (loaded, total) => {
+        const jobId = await uploadFile(file, { timestamps: timestampsCheckbox.checked, summarize: summarizeCheckbox.checked, offset: offsetSeconds }, signal, (loaded, total) => {
             if (loaded !== lastLoaded) { lastLoaded = loaded; lastChange = Date.now(); }
             const mb = (n) => (n / 1048576).toFixed(0);
             setProgress(loaded / total * 100, `${Math.round(loaded / total * 100)}% uploaded (${mb(loaded)} / ${mb(total)} MB)`);
@@ -515,6 +554,9 @@ async function startTranscription(file) {
 // Display Results
 function displayResults(result, elapsedMs) {
     hideProgress();
+    lastEndOffset = result.end_offset || result.duration || null;
+    offsetInput.value = '00:00:00'; // next file starts at 0 unless the user opts to continue
+    updateOffsetRow();
 
     if (elapsedMs != null) {
         const totalSecs = Math.round(elapsedMs / 1000);
