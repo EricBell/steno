@@ -11,7 +11,7 @@ fetch('/api/models')
     .catch(() => {});
 
 // Estimate constants
-const MODEL_SPEED_FACTORS = { tiny: 0.5, base: 4.0, small: 6.7, medium: 12.5, large: 25.0 };
+const MODEL_SPEED_FACTORS = { tiny: 0.02, base: 0.05, small: 0.15, medium: 0.5, large: 1.0 }  // CPU int8 processing seconds per audio second (rough);
 const OLLAMA_CONTEXT_TOKENS = 128000;
 const WORDS_PER_MINUTE = 130;
 const TOKENS_PER_WORD = 1.3;
@@ -336,18 +336,17 @@ shareDialog.addEventListener('click', (e) => { if (e.target === shareDialog) sha
 
 // --- Transcription ---
 
-function startProgressAnimation(estimatedSecs) {
-    const startTime = Date.now();
-    progressBarFill.style.width = '0%';
-    progressStats.textContent = '0% · 0s elapsed';
-    progressInterval = setInterval(() => {
-        const elapsedSec = (Date.now() - startTime) / 1000;
-        const pct = estimatedSecs > 0
-            ? Math.min(90, (elapsedSec / estimatedSecs) * 90)
-            : Math.min(90, elapsedSec * 2);
-        progressBarFill.style.width = pct.toFixed(1) + '%';
-        progressStats.textContent = `${Math.round(pct)}% · ${formatDuration(elapsedSec)} elapsed`;
-    }, 500);
+const STAGE_LABELS = {
+    queued: 'Queued...',
+    analyzing: 'Analyzing file...',
+    extracting: 'Extracting audio...',
+    transcribing: 'Transcribing...',
+    summarizing: 'Summarizing...',
+};
+
+function setProgress(pct, text) {
+    progressBarFill.style.width = pct.toFixed(1) + '%';
+    progressStats.textContent = text;
 }
 
 function stopProgressAnimation(finalPct) {
@@ -360,14 +359,73 @@ function stopProgressAnimation(finalPct) {
     }
 }
 
+function setProgressLabel(text) {
+    document.querySelector('.progress-text').textContent = text;
+}
+
+// Upload with real byte-level progress via XHR. Resolves with the job id.
+function uploadFile(formData, signal, onProgress) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/transcribe');
+        xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded, e.total); };
+        xhr.onload = () => {
+            let data = null;
+            try { data = JSON.parse(xhr.responseText); } catch (e) {}
+            if (xhr.status >= 200 && xhr.status < 300 && data && data.job_id) resolve(data.job_id);
+            else reject(new Error((data && data.detail) || `Upload failed: ${xhr.status} ${xhr.statusText}`));
+        };
+        xhr.onerror = () => reject(new Error('Network error during upload'));
+        xhr.ontimeout = () => reject(new Error('Upload timed out'));
+        signal.addEventListener('abort', () => {
+            xhr.abort();
+            reject(new DOMException('Aborted', 'AbortError'));
+        });
+        xhr.send(formData);
+    });
+}
+
+// Poll the server job until it finishes, showing the real stage and progress.
+async function pollJob(jobId, signal, startTime) {
+    let failures = 0;
+    while (true) {
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        await new Promise(r => setTimeout(r, 1500));
+        let job;
+        try {
+            const res = await fetch(`/api/jobs/${jobId}`, { signal });
+            if (res.status === 404) throw new Error('Server lost the job (it may have restarted)');
+            if (!res.ok) throw new Error(`Status check failed: ${res.status}`);
+            job = await res.json();
+            failures = 0;
+        } catch (err) {
+            if (err.name === 'AbortError' || err.message.startsWith('Server lost')) throw err;
+            if (++failures >= 5) throw new Error('Lost contact with the server');
+            continue;
+        }
+        if (job.status === 'error') throw new Error(job.error || 'Transcription failed');
+        if (job.status === 'done') return job.result;
+        const elapsed = formatDuration((Date.now() - startTime) / 1000);
+        const label = STAGE_LABELS[job.stage] || 'Processing...';
+        setProgressLabel(label);
+        if (job.stage === 'transcribing') {
+            setProgress(job.progress * 100, `${Math.round(job.progress * 100)}% transcribed · ${elapsed} elapsed`);
+        } else {
+            setProgress(0, `${label} ${elapsed} elapsed`);
+        }
+    }
+}
+
 async function startTranscription(file) {
     currentSourceFile = file.name;
     document.getElementById('progressFile').textContent = file.name;
     hideError();
     estimatePanel.classList.add('hidden');
     showProgress();
-    startProgressAnimation(estimatedSeconds);
+    setProgressLabel('Uploading...');
+    setProgress(0, 'Starting upload...');
     abortController = new AbortController();
+    const signal = abortController.signal;
 
     const formData = new FormData();
     formData.append('file', file);
@@ -375,24 +433,23 @@ async function startTranscription(file) {
     formData.append('summarize', summarizeCheckbox.checked);
 
     const startTime = Date.now();
-    try {
-        const response = await fetch('/api/transcribe', {
-            method: 'POST',
-            body: formData,
-            signal: abortController.signal
-        });
-
-        if (!response.ok) {
-            let errorMsg = `Upload failed: ${response.statusText}`;
-            try {
-                const errorData = await response.json();
-                if (errorData.detail) errorMsg = errorData.detail;
-            } catch (e) {}
-            throw new Error(errorMsg);
+    let lastChange = Date.now();
+    let lastLoaded = 0;
+    const stallTimer = setInterval(() => {
+        if (Date.now() - lastChange > 30000 && lastLoaded > 0) {
+            progressStats.textContent += ' · upload appears stalled';
         }
-
+    }, 5000);
+    try {
+        const jobId = await uploadFile(formData, signal, (loaded, total) => {
+            if (loaded !== lastLoaded) { lastLoaded = loaded; lastChange = Date.now(); }
+            const mb = (n) => (n / 1048576).toFixed(0);
+            setProgress(loaded / total * 100, `${Math.round(loaded / total * 100)}% uploaded (${mb(loaded)} / ${mb(total)} MB)`);
+        });
+        clearInterval(stallTimer);
+        const processStart = Date.now();
+        const result = await pollJob(jobId, signal, processStart);
         const elapsed = Date.now() - startTime;
-        const result = await response.json();
         stopProgressAnimation(100);
         progressStats.textContent = '100% · complete';
         await new Promise(resolve => setTimeout(resolve, 400));
@@ -402,15 +459,16 @@ async function startTranscription(file) {
             stopProgressAnimation(0);
             hideProgress();
             estimatePanel.classList.remove('hidden');
-            showInfo('Transcription cancelled.');
+            showInfo('Cancelled (a job already started on the server may still finish).');
         } else {
             stopProgressAnimation(0);
-            console.error('Upload error:', error);
+            console.error('Transcription error:', error);
             showError(`Error: ${error.message}`);
             hideProgress();
             showDropZone();
         }
     } finally {
+        clearInterval(stallTimer);
         abortController = null;
     }
 }

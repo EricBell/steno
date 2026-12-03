@@ -25,11 +25,12 @@ Steno lets users upload a video or audio file through a browser UI and receive a
 
 ```
 steno/
-├── pyproject.toml          # Project metadata & dependencies (version: 0.3.0)
+├── pyproject.toml          # Project metadata & dependencies (version: 0.5.0)
 ├── uv.lock                 # Locked dependency tree
 ├── main.py                 # Thin entry point (delegates to whisper/app.py)
 ├── docker-compose.yml      # Local dev (port 8000, no restart policy)
 ├── docker-compose.dokploy.yml  # Production (port 3000, restart policy, named volumes)
+├── up.sh / down.sh         # Wrappers for `docker compose up -d` / `down`
 ├── CLAUDE.md               # Dev guidance for Claude Code
 └── whisper/
     ├── app.py              # FastAPI app — routes, lifespan, request handling
@@ -39,8 +40,8 @@ steno/
     ├── models.py           # Pydantic request/response models
     ├── Dockerfile          # Ubuntu 22.04 base, installs Python 3.11 + ffmpeg + uv
     └── static/
-        ├── index.html      # Single-page UI (version tag: v0.3.0)
-        ├── app.js          # All frontend logic (~373 lines, vanilla JS)
+        ├── index.html      # Single-page UI (version tag: v0.5.0)
+        ├── app.js          # All frontend logic (~600 lines, vanilla JS)
         └── styles.css      # Styling
 ```
 
@@ -48,18 +49,19 @@ steno/
 
 **Single-process, single-service design.** FastAPI serves both the REST API and static frontend from the same process. No reverse proxy; the app binds directly on the configured port.
 
-**Request lifecycle for a transcription:**
-1. Browser POSTs multipart form data to `POST /api/transcribe`
-2. `app.py` validates file size against `MAX_FILE_SIZE_MB`, streams to a temp file under `/app/temp/`
-3. `VideoProcessor.validate_file()` checks the extension whitelist; `get_duration()` shells out to ffprobe
-4. `VideoProcessor.extract_audio()` calls ffmpeg: converts to 16kHz mono WAV (required by Whisper)
-5. `TranscriptionEngine.transcribe_audio()` runs faster-whisper (`beam_size=1`, VAD filter enabled)
-6. If `summarize=true`, `OllamaClient.summarize_transcript()` POSTs to Ollama's `/api/generate`; truncates transcript at 8,000 chars to stay within token limits
-7. Both temp files are cleaned up in a `finally` block regardless of outcome
+**Request lifecycle for a transcription (background jobs):**
+1. Browser POSTs multipart form data to `POST /api/transcribe` via XHR (real upload byte progress)
+2. `app.py` validates size against `MAX_FILE_SIZE_MB`, streams the upload in 1MB chunks to a temp file, registers a job in the in-memory `JOBS` dict and returns `202 {job_id}`
+3. `_run_job` runs in the background (blocking work via `asyncio.to_thread`): `validate_file()` / `get_duration()` (ffprobe) → `extract_audio()` (ffmpeg, 16kHz mono WAV) → `transcribe_audio()` (faster-whisper, `beam_size=1`, VAD filter) which reports real progress (`segment.end / duration`) and logs every 5%
+4. If `summarize=true`, `OllamaClient.summarize_transcript()` POSTs to Ollama's `/api/generate`; transcript truncated at 8,000 chars
+5. Temp files are cleaned up in a `finally` block; the result is stored on the job
+6. Browser polls `GET /api/jobs/{id}` every 1.5s for `stage` (queued/analyzing/extracting/transcribing/summarizing), `progress` (0–1) and the final `result`/`error`. Jobs are in memory only (last 20 finished kept; lost on restart).
 
-**Frontend dry-run estimate (no upload needed):** On file selection, `app.js` uses `createObjectURL` + a `<video>`/`<audio>` element to read duration client-side. It then estimates processing time using hardcoded model speed factors and checks whether the transcript would fit in Ollama's 128k context window. Transcription only starts when the user clicks "Transcribe."
+**Frontend dry-run estimate (no upload needed):** On file selection, `app.js` uses `createObjectURL` + a `<video>`/`<audio>` element to read duration client-side. It then estimates processing time using hardcoded model speed factors and checks whether the transcript would fit in Ollama's 128k context window. Transcription only starts when the user clicks "Transcribe." The source filename is shown on every screen (estimate panel, progress, results).
 
-**Cancellation:** The frontend uses `AbortController` on the fetch request. The request is cancelled at the HTTP level; the server will still finish any in-progress ffmpeg/Whisper work.
+**Share system:** The results header has a Share button (replacing the old "Save to Disk") that opens a dialog of destination cards rendered from the `SHARE_DESTINATIONS[]` array in `app.js`. Each connector is `{ id, label, icon, async run(text, baseName) }` and owns its own config prompt (via `showConfigDialog`) and action. Current connectors: **File** (File System Access API `showSaveFilePicker` starting in Videos, with download-link fallback) and **Email** (`mailto:` link with transcript as body; default address is hardcoded in `app.js`). Add a destination by appending an object to the array.
+
+**Cancellation:** The frontend aborts the upload XHR / stops polling. A job already started on the server still runs to completion.
 
 **Model loading:** The `WhisperModel` is loaded once at startup in the FastAPI lifespan hook and held as a global instance. There is no request queuing — concurrent uploads would share the same model instance.
 
@@ -96,7 +98,8 @@ All configuration is via environment variables:
 - `GET /` — serves `static/index.html`
 - `GET /api/health` — Whisper model + Ollama availability status
 - `GET /api/models` — current model, available models, device, max file size
-- `POST /api/transcribe` — main transcription endpoint (multipart form)
+- `POST /api/transcribe` — starts a transcription job (multipart form); returns `{job_id}`
+- `GET /api/jobs/{id}` — job status, stage, real progress, result
 - `GET /docs` — Swagger UI (FastAPI auto-generated)
 
 ## Key Entry Points
@@ -108,7 +111,7 @@ All configuration is via environment variables:
 
 ## Notes & Gotchas
 
-- **Rebuild required for code changes in Docker.** `whisper/*.py` and `whisper/static/` are copied at build time (`COPY` in Dockerfile), not mounted. Any Python or static file change needs `docker-compose up -d --build`.
+- **Rebuild required for Python changes in Docker.** `whisper/*.py` is copied at build time (`COPY` in Dockerfile) and needs `docker-compose up -d --build`. In local dev (`docker-compose.yml`), `./whisper/static` is volume-mounted to `/app/static`, so static changes are live — just bump the `?v=` string. The Dokploy compose does not mount it.
 - **Version must be updated in three places:** `pyproject.toml`, `index.html` version text, and both `?v=` cache-busting query strings on the `<link>` and `<script>` tags.
 - **Two compose files with different ports:** dev uses port 8000; production (`docker-compose.dokploy.yml`) uses port 3000 and adds `restart: unless-stopped` plus named volumes for model persistence.
 - **No request queue.** The global `TranscriptionEngine` instance is shared across concurrent requests. Under load, concurrent transcriptions would run simultaneously on the same CPU, degrading performance.

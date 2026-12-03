@@ -1,5 +1,9 @@
+import asyncio
 import os
+import shutil
 import tempfile
+import uuid
+from typing import Any, Dict, Optional
 from pathlib import Path
 from contextlib import asynccontextmanager
 import logging
@@ -131,99 +135,53 @@ async def get_models():
     )
 
 
-@app.post("/api/transcribe", response_model=TranscriptionResponse)
-async def transcribe_video(
-    file: UploadFile = File(..., description="Video or audio file to transcribe"),
-    include_timestamps: bool = Form(default=False, description="Include timestamp information"),
-    summarize: bool = Form(default=False, description="Generate AI summary using Ollama"),
-    language: str = Form(default=None, description="Language code (e.g., 'en', 'es'). Auto-detect if not provided.")
-):
-    """
-    Transcribe a video or audio file to text.
+JOBS: Dict[str, Dict[str, Any]] = {}
+MAX_JOBS_KEPT = 20
+BACKGROUND_TASKS: set = set()
 
-    Accepts video/audio files, extracts audio, and uses Whisper for transcription.
-    Optionally includes timestamps and generates AI summary.
-    """
-    uploaded_file_path = None
+
+def _prune_jobs():
+    done = [k for k, v in JOBS.items() if v["status"] in ("done", "error")]
+    for k in done[:-MAX_JOBS_KEPT]:
+        JOBS.pop(k, None)
+
+
+async def _run_job(job_id: str, uploaded_file_path: str, include_timestamps: bool,
+                   summarize: bool, language: Optional[str]):
+    """Process an uploaded file in the background, updating JOBS[job_id]."""
+    job = JOBS[job_id]
     audio_file_path = None
-
     try:
-        # Validate file size
-        max_file_size_mb = int(os.getenv("MAX_FILE_SIZE_MB", 500))
-        max_size = max_file_size_mb * 1024 * 1024
-        file.file.seek(0, 2)  # Seek to end
-        file_size = file.file.tell()
-        file.file.seek(0)  # Reset to beginning
-
-        if file_size > max_size:
-            raise HTTPException(
-                status_code=413,
-                detail=f"File too large. Maximum size is {max_file_size_mb}MB. Your file: {file_size / (1024*1024):.1f}MB"
-            )
-
-        logger.info(f"Received file: {file.filename} ({file_size / (1024*1024):.2f}MB)")
-
-        # Save uploaded file to temp directory
-        with tempfile.NamedTemporaryFile(delete=False, suffix=Path(file.filename).suffix) as tmp:
-            uploaded_file_path = tmp.name
-            content = await file.read()
-            tmp.write(content)
-
-        logger.info(f"Saved uploaded file to {uploaded_file_path}")
-
-        # Validate file format
+        job.update(stage="analyzing", progress=0.0)
         if not video_processor.validate_file(uploaded_file_path):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported file format: {Path(file.filename).suffix}"
-            )
+            raise ValueError(f"Unsupported file format: {Path(job['filename']).suffix}")
 
-        # Get video duration
-        duration = video_processor.get_duration(uploaded_file_path)
-        logger.info(f"Video duration: {duration:.2f}s")
+        duration = await asyncio.to_thread(video_processor.get_duration, uploaded_file_path)
+        logger.info(f"[{job_id}] Video duration: {duration:.2f}s")
 
-        # Extract audio
-        logger.info("Extracting audio...")
-        audio_file_path = video_processor.extract_audio(uploaded_file_path)
+        job.update(stage="extracting")
+        audio_file_path = await asyncio.to_thread(video_processor.extract_audio, uploaded_file_path)
 
-        # Transcribe
-        logger.info("Starting transcription...")
-        transcript, segments, metadata = transcription_engine.transcribe_audio(
-            audio_file_path,
-            language=language,
-            include_timestamps=include_timestamps
+        job.update(stage="transcribing", progress=0.0)
+        loop_progress = lambda f: job.update(progress=f)
+        transcript, segments, metadata = await asyncio.to_thread(
+            transcription_engine.transcribe_audio,
+            audio_file_path, language, include_timestamps, loop_progress
         )
 
-        logger.info(f"Transcription complete. Text length: {len(transcript)} characters")
-
-        # Convert segments to response model if present
         segment_models = None
         if segments:
-            segment_models = [
-                TranscriptionSegment(
-                    start=seg["start"],
-                    end=seg["end"],
-                    text=seg["text"]
-                )
-                for seg in segments
-            ]
+            segment_models = [TranscriptionSegment(start=s["start"], end=s["end"], text=s["text"])
+                              for s in segments]
 
-        # Generate summary if requested
         summary = None
         if summarize:
-            logger.info("Generating summary...")
-            ollama_available = await ollama_client.health_check()
-
-            if ollama_available:
+            job.update(stage="summarizing")
+            if await ollama_client.health_check():
                 summary = await ollama_client.summarize_transcript(transcript)
-                if summary:
-                    logger.info("Summary generated successfully")
-                else:
-                    logger.warning("Failed to generate summary")
             else:
                 logger.warning("Ollama service not available, skipping summarization")
 
-        # Build response
         response = TranscriptionResponse(
             text=transcript,
             language=metadata["language"],
@@ -232,21 +190,65 @@ async def transcribe_video(
             segments=segment_models,
             summary=summary
         )
-
-        return response
-
-    except HTTPException:
-        raise
+        job.update(status="done", stage="done", progress=1.0, result=response.model_dump())
+        logger.info(f"[{job_id}] Complete. Text length: {len(transcript)} characters")
     except Exception as e:
-        logger.error(f"Transcription error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
-
+        logger.error(f"[{job_id}] Transcription error: {e}", exc_info=True)
+        job.update(status="error", error=str(e))
     finally:
-        # Cleanup temporary files
-        if uploaded_file_path:
-            video_processor.cleanup(uploaded_file_path)
+        video_processor.cleanup(uploaded_file_path)
         if audio_file_path:
             video_processor.cleanup(audio_file_path)
+
+
+@app.post("/api/transcribe", status_code=202)
+async def transcribe_video(
+    file: UploadFile = File(..., description="Video or audio file to transcribe"),
+    include_timestamps: bool = Form(default=False, description="Include timestamp information"),
+    summarize: bool = Form(default=False, description="Generate AI summary using Ollama"),
+    language: str = Form(default=None, description="Language code (e.g., 'en', 'es'). Auto-detect if not provided.")
+):
+    """
+    Accept an upload and start a background transcription job.
+
+    Returns {"job_id": ...}; poll GET /api/jobs/{job_id} for stage, progress and result.
+    """
+    max_file_size_mb = int(os.getenv("MAX_FILE_SIZE_MB", 500))
+    max_size = max_file_size_mb * 1024 * 1024
+    file.file.seek(0, 2)
+    file_size = file.file.tell()
+    file.file.seek(0)
+
+    if file_size > max_size:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File too large. Maximum size is {max_file_size_mb}MB. Your file: {file_size / (1024*1024):.1f}MB"
+        )
+
+    logger.info(f"Received file: {file.filename} ({file_size / (1024*1024):.2f}MB)")
+
+    # Stream to disk in chunks (never hold the whole upload in memory)
+    with tempfile.NamedTemporaryFile(delete=False, suffix=Path(file.filename or "").suffix) as tmp:
+        uploaded_file_path = tmp.name
+        await asyncio.to_thread(shutil.copyfileobj, file.file, tmp, 1024 * 1024)
+
+    job_id = uuid.uuid4().hex[:12]
+    JOBS[job_id] = {"status": "running", "stage": "queued", "progress": 0.0,
+                    "filename": file.filename, "result": None, "error": None}
+    _prune_jobs()
+    task = asyncio.create_task(_run_job(job_id, uploaded_file_path, include_timestamps, summarize, language))
+    BACKGROUND_TASKS.add(task)
+    task.add_done_callback(BACKGROUND_TASKS.discard)
+    return {"job_id": job_id}
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job(job_id: str):
+    """Report the status, stage, real progress (0-1) and, when done, the result of a job."""
+    job = JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown job (the server may have restarted)")
+    return {"job_id": job_id, **job}
 
 
 @app.exception_handler(Exception)

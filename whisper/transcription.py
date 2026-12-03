@@ -1,5 +1,5 @@
 import os
-from typing import Tuple, List, Optional, Dict, Any
+from typing import Tuple, List, Optional, Dict, Any, Callable
 from faster_whisper import WhisperModel
 import logging
 
@@ -44,7 +44,8 @@ class TranscriptionEngine:
         self,
         audio_path: str,
         language: Optional[str] = None,
-        include_timestamps: bool = False
+        include_timestamps: bool = False,
+        progress_cb: Optional[Callable[[float], None]] = None
     ) -> Tuple[str, Optional[List[Dict[str, Any]]], Dict[str, Any]]:
         """
         Transcribe audio file to text.
@@ -83,8 +84,17 @@ class TranscriptionEngine:
             full_text = []
             segment_list = []
 
+            last_logged = -10.0
             for segment in segments:
                 text = segment.text.strip()
+
+                if info.duration and info.duration > 0:
+                    frac = min(1.0, segment.end / info.duration)
+                    if progress_cb:
+                        progress_cb(frac)
+                    if frac * 100 - last_logged >= 5:
+                        last_logged = frac * 100
+                        logger.info(f"Transcription progress: {frac * 100:.0f}% ({segment.end:.0f}s / {info.duration:.0f}s)")
 
                 if include_timestamps:
                     # Format with timestamps: [HH:MM:SS] Text
